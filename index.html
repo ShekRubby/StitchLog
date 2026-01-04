@@ -1,0 +1,521 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { 
+  Plus, Search, User, Phone, Ruler, Scissors, Save, ArrowLeft, Edit2, 
+  Trash2, DollarSign, Loader2, Printer, FileText, Settings, MapPin, 
+  Palette, PenTool, Shirt, Briefcase, Upload, Image as ImageIcon, 
+  X, Coins, Calendar, Clock, Camera, Layers, CheckCircle2, Share2
+} from 'lucide-react';
+
+// Firebase Imports
+import { initializeApp } from "firebase/app";
+import { 
+  getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged 
+} from "firebase/auth";
+import { 
+  getFirestore, collection, addDoc, updateDoc, deleteDoc, setDoc,
+  doc, onSnapshot, serverTimestamp 
+} from "firebase/firestore";
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Mobile & PWA Setup (Injected into Head) ---
+const injectPwaMeta = () => {
+  const meta = document.createElement('meta');
+  meta.name = "apple-mobile-web-app-capable";
+  meta.content = "yes";
+  document.head.appendChild(meta);
+
+  const statusMeta = document.createElement('meta');
+  statusMeta.name = "apple-mobile-web-app-status-bar-style";
+  statusMeta.content = "black-translucent";
+  document.head.appendChild(statusMeta);
+  
+  // Viewport for notched phones
+  const viewport = document.querySelector('meta[name="viewport"]');
+  if (viewport) {
+    viewport.content = "width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no";
+  }
+};
+
+// --- Constants & Themes ---
+const THEMES = {
+  indigo: { name: 'Royal Indigo', primary: 'bg-indigo-600', hover: 'hover:bg-indigo-700', text: 'text-indigo-600', light: 'bg-indigo-50', border: 'border-indigo-200' },
+  emerald: { name: 'Fresh Emerald', primary: 'bg-emerald-600', hover: 'hover:bg-emerald-700', text: 'text-emerald-600', light: 'bg-emerald-50', border: 'border-emerald-200' },
+  rose: { name: 'Hot Rose', primary: 'bg-rose-600', hover: 'hover:bg-rose-700', text: 'text-rose-600', light: 'bg-rose-50', border: 'border-rose-200' },
+  slate: { name: 'Classic Slate', primary: 'bg-slate-800', hover: 'hover:bg-slate-900', text: 'text-slate-800', light: 'bg-slate-100', border: 'border-slate-200' },
+};
+
+const COMMON_CURRENCIES = ['$', '₦', '£', '€', 'GH₵', 'KSh', 'R', '₹'];
+const ICONS = { scissors: Scissors, needle: PenTool, shirt: Shirt, ruler: Ruler, briefcase: Briefcase };
+const DEFAULT_MEASUREMENT_TEMPLATE = ['Chest', 'Waist', 'Hip', 'Shoulder', 'Sleeve Length', 'Neck', 'Inseam', 'Outseam', 'Thigh', 'Height'];
+
+// --- Helpers ---
+const slugify = (text) => text.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+
+const getDeadlineStatus = (dateStr) => {
+  if (!dateStr) return null;
+  const deadline = new Date(dateStr);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  deadline.setHours(0, 0, 0, 0);
+  const diffTime = deadline - today;
+  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) return { label: 'Overdue', color: 'text-red-600 bg-red-50 border-red-100' };
+  if (diffDays === 0) return { label: 'Due Today', color: 'text-red-600 bg-red-50 border-red-100' };
+  if (diffDays === 1) return { label: 'Due Tomorrow', color: 'text-amber-600 bg-amber-50 border-amber-100' };
+  return { label: `${diffDays} days left`, color: 'text-indigo-600 bg-indigo-50 border-indigo-100' };
+};
+
+const StatCard = ({ title, value, colorClass }) => (
+  <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex-1">
+    <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">{title}</p>
+    <p className={`text-lg font-black ${colorClass}`}>{value}</p>
+  </div>
+);
+
+const MeasurementItem = ({ label, value }) => (
+  <div className="flex justify-between items-center py-3 border-b border-slate-50 last:border-0">
+    <span className="text-slate-500 text-sm font-medium">{label}</span>
+    <span className="font-black text-slate-800">{value || '-'} <small className="text-[10px] opacity-40">IN</small></span>
+  </div>
+);
+
+export default function TailorApp() {
+  const [user, setUser] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [view, setView] = useState('list'); 
+  const [selectedCustomer, setSelectedCustomer] = useState(null);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [uploadingField, setUploadingField] = useState(null);
+
+  const logoInputRef = useRef(null);
+  const designInputRef = useRef(null);
+  const materialInputRef = useRef(null);
+
+  const defaultSettings = {
+    businessName: 'StitchLog', tagline: 'Professional Tailoring Services',
+    address: '', phone: '', theme: 'indigo', icon: 'scissors', logoUrl: '',
+    currency: '$', measurementTemplate: DEFAULT_MEASUREMENT_TEMPLATE
+  };
+  const [settings, setSettings] = useState(defaultSettings);
+  const [tempSettings, setTempSettings] = useState(defaultSettings);
+
+  const [formData, setFormData] = useState({ 
+    name: '', phone: '', gender: 'Female', notes: '', deadline: '', 
+    styleName: '', designUrl: '', materialUrl: '',
+    measurements: {}, payment: { total: '', paid: '' } 
+  });
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    injectPwaMeta();
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsubCustomers = onSnapshot(collection(db, 'artifacts', appId, 'users', user.uid, 'customers'), (snapshot) => {
+      setCustomers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })).sort((a, b) => b.createdAt?.seconds - a.createdAt?.seconds));
+      setLoading(false);
+    });
+    const unsubSettings = onSnapshot(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'profile'), (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setSettings(prev => ({ ...prev, ...data }));
+        setTempSettings(prev => ({ ...prev, ...data }));
+      }
+    });
+    return () => { unsubCustomers(); unsubSettings(); };
+  }, [user]);
+
+  const currentTheme = THEMES[settings.theme] || THEMES.indigo;
+  const BrandIcon = ICONS[settings.icon] || Scissors;
+
+  const handleImageUpload = (event, field) => {
+    const file = event.target.files[0];
+    if (file) {
+      if (file.size > 300 * 1024) {
+        alert("Photo is too large (Max 300KB). Please use a smaller image.");
+        return;
+      }
+      setUploadingField(field);
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (field === 'logo') setTempSettings(prev => ({ ...prev, logoUrl: reader.result, icon: '' }));
+        else setFormData(prev => ({ ...prev, [field]: reader.result }));
+        setUploadingField(null);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleSaveCustomer = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    setIsSaving(true);
+    try {
+      const ref = collection(db, 'artifacts', appId, 'users', user.uid, 'customers');
+      const payload = { ...formData, updatedAt: serverTimestamp() };
+      if (view === 'add') {
+        payload.createdAt = serverTimestamp();
+        await addDoc(ref, payload);
+      } else {
+        await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'customers', selectedCustomer.id), payload);
+      }
+      setView('list');
+    } catch (error) { 
+      alert("Error: Profile might be too large. Try removing one image.");
+    } finally { setIsSaving(false); }
+  };
+
+  if (loading) return <div className="flex items-center justify-center min-h-screen bg-slate-50"><Loader2 className="animate-spin text-slate-400 w-10 h-10" /></div>;
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans pb-24 touch-none overflow-x-hidden">
+      
+      {/* MOBILE HEADER */}
+      {view === 'list' ? (
+        <header className={`${currentTheme.primary} px-6 pt-12 pb-16 rounded-b-[3rem] shadow-xl text-white relative`}>
+          <div className="flex justify-between items-center mb-8">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 bg-white rounded-2xl flex items-center justify-center shadow-lg overflow-hidden">
+                {settings.logoUrl ? <img src={settings.logoUrl} className="w-full h-full object-contain p-1" alt="Logo" /> : <BrandIcon className={`${currentTheme.text} w-7 h-7`} />}
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-xl font-black truncate max-w-[180px]">{settings.businessName}</h1>
+                <p className="text-white/60 text-[10px] font-bold uppercase tracking-widest truncate">{settings.tagline}</p>
+              </div>
+            </div>
+            <button onClick={() => setView('settings')} className="p-3 bg-white/10 rounded-2xl hover:bg-white/20 transition-all active:scale-90"><Settings className="w-6 h-6" /></button>
+          </div>
+          <div className="bg-white/15 backdrop-blur-xl p-1.5 rounded-2xl flex items-center border border-white/20 shadow-inner">
+            <Search className="w-5 h-5 text-white/50 ml-3" />
+            <input placeholder="Find client or phone..." className="w-full bg-transparent border-none focus:ring-0 text-white placeholder-white/40 py-2.5 px-3 focus:outline-none font-medium" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+          </div>
+        </header>
+      ) : view !== 'invoice' && (
+        <div className="bg-white sticky top-0 z-50 px-4 pt-10 pb-4 flex items-center justify-between border-b border-slate-100 shadow-sm">
+           <button onClick={() => setView(view === 'edit' ? 'details' : 'list')} className="p-2.5 bg-slate-50 rounded-2xl text-slate-600 active:scale-90 transition-transform"><ArrowLeft className="w-6 h-6" /></button>
+           <h2 className="font-black text-slate-800 tracking-tight">{view === 'add' ? 'New Job' : view === 'edit' ? 'Update Info' : 'Client Profile'}</h2>
+           {view === 'details' ? (
+              <button onClick={() => { setFormData(selectedCustomer); setView('edit'); }} className={`${currentTheme.primary} text-white text-xs font-black px-5 py-2.5 rounded-2xl shadow-md active:scale-95`}>EDIT</button>
+           ) : <div className="w-11" />}
+        </div>
+      )}
+
+      <div className={`px-4 ${view === 'list' ? '-mt-10' : 'mt-6'} max-w-xl mx-auto overflow-y-auto`}>
+        
+        {/* DASHBOARD LIST */}
+        {view === 'list' && (
+          <div className="space-y-5">
+            <div className="flex gap-4">
+              <StatCard title="Active Jobs" value={customers.length} colorClass="text-slate-800" />
+              <StatCard title="Balance" value={`${settings.currency}${customers.reduce((acc, c) => acc + (parseFloat(c.payment?.total||0)-parseFloat(c.payment?.paid||0)), 0).toFixed(0)}`} colorClass="text-red-500" />
+            </div>
+            
+            {customers.filter(c => c.name.toLowerCase().includes(searchTerm.toLowerCase()) || c.phone.includes(searchTerm)).map(c => {
+              const bal = parseFloat(c.payment?.total||0)-parseFloat(c.payment?.paid||0);
+              const status = getDeadlineStatus(c.deadline);
+              return (
+                <div key={c.id} onClick={() => { setSelectedCustomer(c); setView('details'); }} className="bg-white p-5 rounded-[2rem] shadow-sm border border-slate-100 flex flex-col gap-4 active:scale-[0.98] transition-all group">
+                  <div className="flex justify-between items-center">
+                    <div className="flex items-center gap-4">
+                      <div className={`w-14 h-14 rounded-2xl flex items-center justify-center font-black text-xl shadow-inner ${c.gender === 'Male' ? 'bg-blue-50 text-blue-500' : 'bg-pink-50 text-pink-500'}`}>{c.name[0]}</div>
+                      <div>
+                        <h3 className="font-black text-slate-800 text-lg leading-tight">{c.name}</h3>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">{c.styleName || 'No Style Name'}</p>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                       {bal > 0 ? <p className="text-xs font-black text-red-500 bg-red-50 px-2 py-1 rounded-lg">{settings.currency}{bal.toFixed(0)}</p> : <CheckCircle2 className="w-6 h-6 text-green-500" />}
+                    </div>
+                  </div>
+                  {status && <div className={`flex items-center justify-between px-4 py-2.5 rounded-2xl border text-[11px] font-black ${status.color}`}>
+                    <span className="flex items-center gap-2"><Calendar className="w-3.5 h-3.5" /> {new Date(c.deadline).toLocaleDateString()}</span>
+                    <span className="uppercase tracking-widest">{status.label}</span>
+                  </div>}
+                </div>
+              );
+            })}
+            
+            <button onClick={() => { setFormData({ name: '', phone: '', gender: 'Female', notes: '', deadline: '', styleName: '', designUrl: '', materialUrl: '', measurements: {}, payment: { total: '', paid: '' } }); setView('add'); }} 
+              className={`fixed bottom-8 right-6 w-16 h-16 ${currentTheme.primary} text-white rounded-[2rem] shadow-2xl flex items-center justify-center active:scale-90 hover:scale-105 transition-all z-50 border-4 border-white`}>
+              <Plus className="w-10 h-10" />
+            </button>
+          </div>
+        )}
+
+        {/* PROFILE VIEW */}
+        {view === 'details' && selectedCustomer && (
+          <div className="space-y-6 pb-20">
+            <div className="bg-white p-8 rounded-[3rem] shadow-sm border border-slate-100 text-center relative overflow-hidden">
+               <div className={`w-24 h-24 mx-auto rounded-[2.5rem] flex items-center justify-center text-4xl font-black mb-4 shadow-xl ${selectedCustomer.gender === 'Male' ? 'bg-blue-50 text-blue-500' : 'bg-pink-50 text-pink-500'}`}>{selectedCustomer.name[0]}</div>
+               <h1 className="text-2xl font-black text-slate-800">{selectedCustomer.name}</h1>
+               <p className="text-slate-400 font-bold mb-8">{selectedCustomer.phone}</p>
+               <button onClick={() => setView('invoice')} className="w-full py-4 bg-slate-900 text-white rounded-2xl flex items-center justify-center gap-3 font-black shadow-lg active:scale-95 transition-all"><FileText className="w-6 h-6" /> VIEW INVOICE</button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div className="bg-white p-5 rounded-[2rem] border border-slate-100 shadow-sm flex flex-col items-center text-center">
+                 <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Style</p>
+                 <p className="font-black text-slate-800">{selectedCustomer.styleName || 'N/A'}</p>
+              </div>
+              <div className="bg-white p-5 rounded-[2rem] border border-slate-100 shadow-sm flex flex-col items-center text-center">
+                 <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Pickup</p>
+                 <p className="font-black text-slate-800">{selectedCustomer.deadline ? new Date(selectedCustomer.deadline).toLocaleDateString() : 'Set Date'}</p>
+              </div>
+            </div>
+
+            {/* PHOTOS */}
+            <div className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-100">
+               <h3 className="font-black text-slate-800 mb-5 flex items-center gap-2 uppercase text-xs tracking-widest"><ImageIcon className={`w-4 h-4 ${currentTheme.text}`} /> Reference Photos</h3>
+               <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                     <p className="text-[9px] font-black text-slate-300 uppercase text-center">Design</p>
+                     <div className="aspect-[3/4] bg-slate-50 rounded-2xl border-2 border-dashed border-slate-100 flex items-center justify-center overflow-hidden">
+                        {selectedCustomer.designUrl ? <img src={selectedCustomer.designUrl} className="w-full h-full object-cover" alt="Design" /> : <Camera className="text-slate-200" />}
+                     </div>
+                  </div>
+                  <div className="space-y-2">
+                     <p className="text-[9px] font-black text-slate-300 uppercase text-center">Material</p>
+                     <div className="aspect-[3/4] bg-slate-50 rounded-2xl border-2 border-dashed border-slate-100 flex items-center justify-center overflow-hidden">
+                        {selectedCustomer.materialUrl ? <img src={selectedCustomer.materialUrl} className="w-full h-full object-cover" alt="Material" /> : <Layers className="text-slate-200" />}
+                     </div>
+                  </div>
+               </div>
+            </div>
+
+            {/* MEASUREMENTS */}
+            <div className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-100">
+               <h3 className="font-black text-slate-800 mb-4 flex items-center gap-2 uppercase text-xs tracking-widest"><Ruler className={`w-4 h-4 ${currentTheme.text}`} /> Size Details</h3>
+               <div className="grid grid-cols-1 divide-y divide-slate-50">
+                 {settings.measurementTemplate.map(label => (
+                   <MeasurementItem key={label} label={label} value={selectedCustomer.measurements[slugify(label)]} />
+                 ))}
+               </div>
+            </div>
+
+            <div className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-100">
+               <h3 className="font-black text-slate-800 mb-6 flex items-center gap-2 uppercase text-xs tracking-widest"><DollarSign className="w-4 h-4 text-green-500" /> Payment</h3>
+               <div className="grid grid-cols-3 gap-3">
+                  <div className="text-center p-3 bg-slate-50 rounded-2xl">
+                    <p className="text-[9px] text-slate-400 font-black uppercase mb-1">Bill</p>
+                    <p className="font-black text-slate-800">{settings.currency}{selectedCustomer.payment?.total || 0}</p>
+                  </div>
+                  <div className="text-center p-3 bg-green-50 rounded-2xl">
+                    <p className="text-[9px] text-green-600 font-black uppercase mb-1">Paid</p>
+                    <p className="font-black text-green-700">{settings.currency}{selectedCustomer.payment?.paid || 0}</p>
+                  </div>
+                  <div className="text-center p-3 bg-red-50 rounded-2xl">
+                    <p className="text-[9px] text-red-500 font-black uppercase mb-1">Balance</p>
+                    <p className="font-black text-red-700">{settings.currency}{(parseFloat(selectedCustomer.payment?.total||0)-parseFloat(selectedCustomer.payment?.paid||0)).toFixed(0)}</p>
+                  </div>
+               </div>
+            </div>
+            
+            <button onClick={async () => { if(confirm("Delete customer profile?")) { await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'customers', selectedCustomer.id)); setView('list'); } }} className="w-full py-4 text-red-400 text-xs font-black uppercase tracking-widest active:scale-95">Delete Profile</button>
+          </div>
+        )}
+
+        {/* SETTINGS */}
+        {view === 'settings' && (
+          <div className="space-y-6 pb-20 max-w-lg mx-auto">
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+              <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><Briefcase className="w-4 h-4 text-slate-400" /> Shop Profile</h3>
+              <div className="flex items-center gap-5">
+                 <div className="w-24 h-24 bg-slate-50 rounded-3xl border-dashed border-2 flex items-center justify-center overflow-hidden shadow-inner">
+                    {tempSettings.logoUrl ? <img src={tempSettings.logoUrl} className="w-full h-full object-contain" alt="Logo" /> : <ImageIcon className="text-slate-200 w-8 h-8" />}
+                 </div>
+                 <div className="flex-1 space-y-3">
+                    <input type="file" ref={logoInputRef} className="hidden" accept="image/*" onChange={e => handleImageUpload(e, 'logo')} />
+                    <button type="button" onClick={() => logoInputRef.current.click()} className={`w-full py-3 ${currentTheme.primary} text-white rounded-2xl text-xs font-black shadow-md`}>UPLOAD LOGO</button>
+                    {tempSettings.logoUrl && <button onClick={() => setTempSettings({...tempSettings, logoUrl: '', icon: 'scissors'})} className="w-full text-[10px] text-red-400 font-black">REMOVE</button>}
+                 </div>
+              </div>
+              <input placeholder="Business Name" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-bold" value={tempSettings.businessName} onChange={e => setTempSettings({...tempSettings, businessName: e.target.value})} />
+              <input placeholder="Shop Tagline" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-bold" value={tempSettings.tagline} onChange={e => setTempSettings({...tempSettings, tagline: e.target.value})} />
+              <input placeholder="Shop Address" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-bold text-sm" value={tempSettings.address} onChange={e => setTempSettings({...tempSettings, address: e.target.value})} />
+              <input placeholder="Shop Phone" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-bold text-sm" value={tempSettings.phone} onChange={e => setTempSettings({...tempSettings, phone: e.target.value})} />
+            </section>
+
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+               <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><Coins className="w-4 h-4 text-amber-500" /> Currency</h3>
+               <div className="flex flex-wrap gap-3">
+                  {COMMON_CURRENCIES.map(c => (
+                    <button key={c} type="button" onClick={() => setTempSettings({...tempSettings, currency: c})} className={`w-11 h-11 rounded-2xl flex items-center justify-center font-black text-lg border-2 transition-all ${tempSettings.currency === c ? 'bg-amber-500 text-white border-amber-500 shadow-lg' : 'bg-slate-50 border-transparent text-slate-400'}`}>{c}</button>
+                  ))}
+               </div>
+            </section>
+
+            <button disabled={isSaving} onClick={async () => {
+              setIsSaving(true);
+              await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'profile'), tempSettings);
+              setView('list'); setIsSaving(false);
+            }} className={`w-full py-5 ${currentTheme.primary} text-white font-black rounded-[2.5rem] shadow-xl hover:shadow-2xl transition-all active:scale-95 uppercase tracking-widest`}>Save All Changes</button>
+          </div>
+        )}
+
+        {/* ADD/EDIT FORM */}
+        {(view === 'add' || view === 'edit') && (
+          <form onSubmit={handleSaveCustomer} className="space-y-6 pb-24 max-w-lg mx-auto">
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+              <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><User className="w-4 h-4 text-indigo-500" /> Basic Info</h3>
+              <input required placeholder="Client Full Name" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black text-lg" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} />
+              <div className="grid grid-cols-2 gap-4">
+                <input required placeholder="Phone" className="p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-bold" value={formData.phone} onChange={e => setFormData({...formData, phone: e.target.value})} />
+                <select className="p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black" value={formData.gender} onChange={e => setFormData({...formData, gender: e.target.value})}><option>Female</option><option>Male</option><option>Child</option></select>
+              </div>
+            </section>
+
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+               <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><Shirt className="w-4 h-4 text-indigo-500" /> The Job</h3>
+               <input placeholder="Style Name (e.g. Kaftan, Agbada)" className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black" value={formData.styleName} onChange={e => setFormData({...formData, styleName: e.target.value})} />
+               
+               <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <p className="text-[9px] uppercase font-black text-slate-300 text-center">Design Sample</p>
+                    <div onClick={() => !uploadingField && designInputRef.current.click()} className="aspect-square bg-slate-50 rounded-3xl border-dashed border-2 border-slate-100 flex flex-col items-center justify-center cursor-pointer active:scale-95 transition-all overflow-hidden shadow-inner">
+                       {uploadingField === 'designUrl' ? <Loader2 className="animate-spin text-slate-300" /> : formData.designUrl ? <img src={formData.designUrl} className="w-full h-full object-cover" alt="Design" /> : <Camera className="text-slate-200" />}
+                    </div>
+                    <input type="file" ref={designInputRef} className="hidden" accept="image/*" onChange={e => handleImageUpload(e, 'designUrl')} />
+                  </div>
+                  <div className="space-y-2">
+                    <p className="text-[9px] uppercase font-black text-slate-300 text-center">Material Photo</p>
+                    <div onClick={() => !uploadingField && materialInputRef.current.click()} className="aspect-square bg-slate-50 rounded-3xl border-dashed border-2 border-slate-100 flex flex-col items-center justify-center cursor-pointer active:scale-95 transition-all overflow-hidden shadow-inner">
+                       {uploadingField === 'materialUrl' ? <Loader2 className="animate-spin text-slate-300" /> : formData.materialUrl ? <img src={formData.materialUrl} className="w-full h-full object-cover" alt="Material" /> : <Layers className="text-slate-200" />}
+                    </div>
+                    <input type="file" ref={materialInputRef} className="hidden" accept="image/*" onChange={e => handleImageUpload(e, 'materialUrl')} />
+                  </div>
+               </div>
+
+               <div className="space-y-1">
+                 <p className="text-[9px] uppercase font-black text-slate-300 ml-2">Collection Date</p>
+                 <input type="date" required className="w-full p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black" value={formData.deadline} onChange={e => setFormData({...formData, deadline: e.target.value})} />
+               </div>
+            </section>
+
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+               <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><Ruler className="w-4 h-4 text-indigo-500" /> Measurements</h3>
+               <div className="grid grid-cols-2 gap-4">
+                 {settings.measurementTemplate.map(label => (
+                   <div key={label}>
+                     <label className="text-[9px] uppercase font-black text-slate-300 ml-1">{label}</label>
+                     <input type="number" step="0.1" className="w-full p-3 bg-slate-50 rounded-xl border-none focus:ring-2 focus:ring-indigo-500 font-bold" value={formData.measurements[slugify(label)] || ''} onChange={e => setFormData({...formData, measurements: {...formData.measurements, [slugify(label)]: e.target.value}})} />
+                   </div>
+                 ))}
+               </div>
+            </section>
+
+            <section className="bg-white p-6 rounded-[2.5rem] shadow-sm space-y-5">
+               <h3 className="font-black text-slate-800 text-xs uppercase tracking-widest flex items-center gap-2"><DollarSign className="w-4 h-4 text-green-500" /> Bill ({settings.currency})</h3>
+               <div className="grid grid-cols-2 gap-4">
+                 <div className="relative"><span className="absolute left-4 top-4 text-slate-300 font-black">{settings.currency}</span><input type="number" placeholder="Total" className="w-full pl-9 p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black" value={formData.payment.total} onChange={e => setFormData({...formData, payment: {...formData.payment, total: e.target.value}})} /></div>
+                 <div className="relative"><span className="absolute left-4 top-4 text-slate-300 font-black">{settings.currency}</span><input type="number" placeholder="Paid" className="w-full pl-9 p-4 bg-slate-50 rounded-2xl border-none focus:ring-2 focus:ring-indigo-500 font-black" value={formData.payment.paid} onChange={e => setFormData({...formData, payment: {...formData.payment, paid: e.target.value}})} /></div>
+               </div>
+            </section>
+            
+            <button disabled={isSaving || !!uploadingField} type="submit" className={`w-full py-5 ${currentTheme.primary} text-white font-black rounded-[2.5rem] shadow-2xl active:scale-95 transition-all uppercase tracking-widest`}>
+              {isSaving ? <Loader2 className="animate-spin mx-auto w-6 h-6" /> : 'Confirm & Save Job'}
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* INVOICE DESIGN (CLEAN & FIXED) */}
+      {view === 'invoice' && selectedCustomer && (
+        <div className="min-h-screen bg-slate-100 flex flex-col items-center p-4 sm:p-10 print:p-0">
+          <div className="w-full max-w-2xl bg-white shadow-2xl p-10 sm:p-16 print:shadow-none min-h-[900px] relative border border-slate-200 rounded-[3rem] overflow-hidden">
+            
+            <div className={`flex flex-col sm:flex-row justify-between items-start border-b-2 pb-10 mb-10 ${currentTheme.border} gap-8`}>
+              <div className="flex items-center gap-5 flex-1">
+                <div className={`w-20 h-20 ${currentTheme.primary} rounded-[2rem] flex items-center justify-center shadow-2xl overflow-hidden flex-shrink-0`}>
+                  {settings.logoUrl ? <img src={settings.logoUrl} className="w-full h-full object-contain p-2" alt="Logo" /> : <BrandIcon className="w-10 h-10 text-white" />}
+                </div>
+                <div>
+                  <h1 className="text-3xl font-black text-slate-900 leading-none">{settings.businessName}</h1>
+                  <p className="text-slate-400 font-bold text-xs mt-2 uppercase tracking-widest">{settings.tagline}</p>
+                </div>
+              </div>
+              <div className="sm:text-right">
+                <h2 className={`text-5xl font-black ${currentTheme.text} opacity-10 tracking-tighter`}>INVOICE</h2>
+                <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-4">Order #{selectedCustomer.id.slice(0, 8).toUpperCase()}</p>
+                <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{new Date().toLocaleDateString()}</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-8 mb-16">
+              <div className="p-8 bg-slate-50 rounded-[2.5rem] border border-slate-100">
+                <p className="text-[10px] font-black text-slate-300 uppercase tracking-widest mb-3">Client Information</p>
+                <h3 className="text-2xl font-black text-slate-900 leading-tight">{selectedCustomer.name}</h3>
+                <p className="text-sm text-slate-500 font-bold mt-2">{selectedCustomer.phone}</p>
+              </div>
+              <div className="p-8 bg-slate-900 rounded-[2.5rem] text-white shadow-2xl">
+                <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-3">Style & Schedule</p>
+                <h3 className="text-xl font-black text-white leading-tight">{selectedCustomer.styleName || 'Custom Fitting'}</h3>
+                <div className="mt-4 pt-4 border-t border-white/10">
+                  <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Expected Pickup</p>
+                  <p className="text-lg font-black text-amber-400">{selectedCustomer.deadline ? new Date(selectedCustomer.deadline).toLocaleDateString(undefined, { dateStyle: 'long' }) : 'To be confirmed'}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="mb-12">
+              <table className="w-full text-left">
+                <thead className="text-slate-400 text-[10px] font-black uppercase tracking-widest border-b border-slate-100">
+                  <tr><th className="py-4 font-black">Description</th><th className="py-4 text-right font-black">Price</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-50">
+                  <tr>
+                    <td className="py-8 pr-4">
+                      <p className="font-black text-slate-800 text-lg">Bespoke Tailoring Service</p>
+                      <p className="text-xs text-slate-400 mt-2 italic leading-relaxed">Design: {selectedCustomer.styleName || 'Standard'}. Handcrafted to custom body measurements.</p>
+                    </td>
+                    <td className="py-8 text-right align-top font-black text-slate-800 text-lg">{settings.currency}{parseFloat(selectedCustomer.payment?.total || 0).toFixed(2)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-col items-end mb-20">
+              <div className="w-full sm:w-72 space-y-4">
+                <div className="flex justify-between px-4 text-xs font-bold text-slate-400 uppercase tracking-widest"><span>Total Bill</span><span>{settings.currency}{parseFloat(selectedCustomer.payment?.total || 0).toFixed(2)}</span></div>
+                <div className="flex justify-between px-4 text-xs font-bold text-green-500 uppercase tracking-widest"><span>Deposit</span><span>-{settings.currency}{parseFloat(selectedCustomer.payment?.paid || 0).toFixed(2)}</span></div>
+                <div className={`flex justify-between p-6 ${currentTheme.primary} text-white rounded-[2rem] shadow-2xl items-center`}>
+                  <span className="font-black uppercase tracking-widest text-xs">Balance Due</span>
+                  <span className="text-2xl font-black">{settings.currency}{(parseFloat(selectedCustomer.payment?.total || 0) - parseFloat(selectedCustomer.payment?.paid || 0)).toFixed(2)}</span>
+                </div>
+              </div>
+            </div>
+            
+            <div className="absolute bottom-12 left-12 right-12 flex flex-col sm:flex-row justify-between items-center pt-8 border-t border-slate-100 gap-4">
+              <div className="text-center sm:text-left">
+                <p className="text-[10px] font-black text-slate-900 uppercase tracking-tighter">{settings.businessName}</p>
+                <p className="text-[9px] text-slate-400 font-bold">{settings.address || 'Crafting with Passion'}</p>
+              </div>
+              <p className="text-[10px] font-black text-slate-300 uppercase tracking-widest italic">"Every stitch tells a story"</p>
+            </div>
+
+            <div className="mt-12 flex flex-col sm:flex-row gap-4 print:hidden">
+              <button onClick={() => window.print()} className={`flex-1 py-5 ${currentTheme.primary} text-white rounded-3xl font-black flex items-center justify-center gap-3 shadow-xl active:scale-95`}><Printer className="w-5 h-5" /> PRINT INVOICE</button>
+              <button onClick={() => setView('details')} className="flex-1 py-5 bg-slate-50 text-slate-400 rounded-3xl font-black active:scale-95 uppercase tracking-widest text-xs">Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
